@@ -1,0 +1,82 @@
+# Poe to Monica migration helper
+
+This project exports your Poe chat history into:
+
+- raw JSON backups
+- one Markdown file per Poe chat
+- larger Markdown chunks that you can upload to Monica
+- a Monica prompt for turning the exported history into a memory summary
+
+## Important limitation
+
+Poe's official API is for building bots; it does not provide an official account-history export API. This script uses the unofficial `poe-api-wrapper`, which authenticates with your Poe browser cookies (`p-b` and `p-lat`). If Poe changes its website/API, the wrapper may break.
+
+Monica appears to support importing files into Chat with Files, Memo, and Bot Knowledge, but there is no reliable public "import my Poe account" endpoint. The automated part here is exporting and packaging the Poe data. The Monica upload step is manual unless Monica adds or documents a suitable import API.
+
+## Setup
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
+```
+
+Open `.env` and put your Poe cookies here:
+
+```env
+POE_P_B=your_p-b_cookie_value
+POE_P_LAT=your_p-lat_cookie_value
+```
+
+To find them:
+
+1. Sign in at <https://poe.com/>.
+2. Open browser developer tools.
+3. Go to Application/Storage, then Cookies, then `https://poe.com`.
+4. Copy the values for `p-b` and `p-lat`.
+
+Treat these like passwords. Anyone with these cookies may be able to access your Poe account session.
+
+## Run
+
+Try a small export first:
+
+```powershell
+python export_poe_history.py --max-chats 5
+```
+
+Then export everything:
+
+```powershell
+python export_poe_history.py
+```
+
+For Monica Chat with Files, keep chunks near the default `90000` characters:
+
+```powershell
+python export_poe_history.py --chunk-chars 90000
+```
+
+For Monica Bot Knowledge, you can usually use larger chunks:
+
+```powershell
+python export_poe_history.py --chunk-chars 900000
+```
+
+## Output
+
+Files are written to `exports/`:
+
+- `exports/chat_index.json`: list of Poe conversations
+- `exports/raw_json/`: complete JSON backup per chat
+- `exports/markdown_chats/`: readable Markdown per chat
+- `exports/monica_chunks/`: files to upload to Monica
+- `exports/monica_memory_prompt.md`: prompt to paste into Monica after uploading chunks
+
+## Suggested Monica workflow
+
+1. Upload files from `exports/monica_chunks/` to Monica Memo, Chat with Files, or a Bot Knowledge base.
+2. Open `exports/monica_memory_prompt.md`.
+3. Paste the prompt into Monica and ask it to create a stable memory summary.
+4. Save the resulting summary into Monica Memo.

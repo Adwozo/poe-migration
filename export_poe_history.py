@@ -9,11 +9,18 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import unquote
 
 
 DEFAULT_OUTPUT_DIR = Path("exports")
 DEFAULT_PAGE_SIZE = 50
 DEFAULT_CHUNK_CHARS = 90_000
+
+
+def configure_output_encoding() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def load_dotenv(path: Path) -> None:
@@ -26,7 +33,7 @@ def load_dotenv(path: Path) -> None:
             continue
 
         key, value = line.split("=", 1)
-        key = key.strip()
+        key = key.strip().lstrip("\ufeff")
         value = value.strip().strip('"').strip("'")
         os.environ.setdefault(key, value)
 
@@ -34,29 +41,143 @@ def load_dotenv(path: Path) -> None:
 def get_poe_tokens() -> dict[str, str]:
     load_dotenv(Path(".env"))
 
-    tokens = {
-        "p-b": os.getenv("POE_P_B", "").strip(),
-        "p-lat": os.getenv("POE_P_LAT", "").strip(),
-    }
-    formkey = os.getenv("POE_FORMKEY", "").strip()
+    p_b = unquote(os.getenv("POE_P_B", "").strip() or os.getenv("POE_PB", "").strip())
+    p_lat = unquote(os.getenv("POE_P_LAT", "").strip() or os.getenv("POE_M_LAT", "").strip())
+    tokens = {"p-b": p_b}
+    if p_lat:
+        tokens["p-lat"] = p_lat
+        tokens["m-lat"] = p_lat
+
+    formkey = unquote(os.getenv("POE_FORMKEY", "").strip())
     if formkey:
         tokens["formkey"] = formkey
 
-    missing = [key for key, value in tokens.items() if key in {"p-b", "p-lat"} and not value]
-    if missing:
-        missing_env = ", ".join("POE_" + key.upper().replace("-", "_") for key in missing)
+    cf_bm = unquote(os.getenv("POE_CF_BM", "").strip() or os.getenv("POE___CF_BM", "").strip())
+    cf_clearance = unquote(os.getenv("POE_CF_CLEARANCE", "").strip())
+    if cf_bm and cf_clearance:
+        tokens["__cf_bm"] = cf_bm
+        tokens["cf_clearance"] = cf_clearance
+
+    poe_formkey = unquote(os.getenv("POE_FORMKEY", "").strip())
+    poe_tchannel = unquote(os.getenv("POE_TCHANNEL", "").strip())
+    poe_revision = unquote(os.getenv("POE_REVISION", "").strip())
+    poe_referer = unquote(os.getenv("POE_REFERER", "").strip())
+    if poe_formkey:
+        tokens["formkey"] = poe_formkey
+    if poe_tchannel:
+        tokens["poe-tchannel"] = poe_tchannel
+    if poe_revision:
+        tokens["poe-revision"] = poe_revision
+    if poe_referer:
+        tokens["referer"] = poe_referer
+
+    if not p_b:
         raise SystemExit(
-            f"Missing Poe credentials: {missing_env}\n"
-            "Copy .env.example to .env and paste your Poe cookies there."
+            "Missing Poe credential: POE_P_B or POE_PB\n"
+            "Copy .env.example to .env and paste your Poe pb/p-b cookie there."
         )
 
     return tokens
+
+
+def create_poe_client(poe_api_cls: type[Any], tokens: dict[str, str]) -> Any:
+    """Create the wrapper client without websocket setup; history export only uses GraphQL."""
+
+    def deferred_connect_ws(self: Any, *args: Any, **kwargs: Any) -> None:
+        self.ws_connecting = False
+        self.ws_connected = False
+
+    poe_api_cls.connect_ws = deferred_connect_ws
+    client = poe_api_cls(tokens=tokens)
+
+    if tokens.get("m-lat"):
+        client.client.cookies.update({"m-lat": tokens["m-lat"]})
+
+    apply_browser_headers(client, tokens)
+    return client
+
+
+def apply_browser_headers(client: Any, tokens: dict[str, str]) -> None:
+    client.client.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) "
+                "Gecko/20100101 Firefox/150.0"
+            ),
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Origin": "https://poe.com",
+            "Referer": tokens.get("referer", "https://poe.com/"),
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+            "DNT": "1",
+            "Sec-GPC": "1",
+        }
+    )
+    if tokens.get("poe-tchannel"):
+        client.client.headers["Poe-Tchannel"] = tokens["poe-tchannel"]
+    if tokens.get("poe-revision"):
+        client.client.headers["Poe-Revision"] = tokens["poe-revision"]
+
+    original_post = client.client.post
+
+    def browser_like_post(url: str, *args: Any, **kwargs: Any) -> Any:
+        headers = dict(kwargs.pop("headers", {}) or {})
+        data = kwargs.get("data")
+        query_name = None
+        if isinstance(data, (bytes, bytearray)):
+            data = data.decode("utf-8", errors="ignore")
+        if isinstance(data, str) and data.lstrip().startswith("{"):
+            try:
+                payload = json.loads(data)
+                query_name = payload.get("queryName")
+            except json.JSONDecodeError:
+                query_name = None
+
+        if "/api/gql_POST" in url and query_name:
+            headers.update(
+                {
+                    "PoeGraphQL": "1",
+                    "Poe-QueryName": query_name,
+                }
+            )
+            if tokens.get("poe-tchannel"):
+                headers["Poe-Tchannel"] = tokens["poe-tchannel"]
+            if tokens.get("poe-revision"):
+                headers["Poe-Revision"] = tokens["poe-revision"]
+
+        return original_post(url, *args, headers=headers, **kwargs)
+
+    client.client.post = browser_like_post
 
 
 def safe_filename(value: str, fallback: str = "untitled") -> str:
     value = re.sub(r"[^\w\-. ]+", "_", value or fallback, flags=re.UNICODE)
     value = re.sub(r"\s+", " ", value).strip()
     return value[:120] or fallback
+
+
+def chat_export_stem(index: int, chat: dict[str, Any]) -> str:
+    title = chat.get("title") or "Untitled"
+    bot = chat.get("bot") or "unknown"
+    chat_id = chat.get("chatId") or chat.get("chatCode") or str(index)
+    return safe_filename(f"{index:04d}_{bot}_{chat_id}_{title}")
+
+
+def existing_export_paths(chat: dict[str, Any], raw_dir: Path) -> list[Path]:
+    chat_id = chat.get("chatId")
+    chat_code = chat.get("chatCode")
+    paths: list[Path] = []
+    if chat_id:
+        paths.extend(raw_dir.glob(f"*_{chat_id}_*.json"))
+    if chat_code:
+        paths.extend(raw_dir.glob(f"*_{chat_code}_*.json"))
+    return paths
+
+
+def collect_markdown_files(markdown_dir: Path) -> list[Path]:
+    return sorted(markdown_dir.glob("*.md"))
 
 
 def poe_timestamp_to_iso(value: Any) -> str | None:
@@ -117,18 +238,61 @@ def normalize_message(message: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def fetch_messages(client: Any, chat: dict[str, Any]) -> list[dict[str, Any]]:
-    bot = chat["bot"]
-    kwargs: dict[str, Any] = {"get_all": True, "include_extended": True}
-    if chat.get("chatCode"):
-        kwargs["chatCode"] = chat["chatCode"]
-    elif chat.get("chatId"):
-        kwargs["chatId"] = chat["chatId"]
-    else:
-        raise ValueError(f"Chat has no chatCode or chatId: {chat}")
+def current_message_author(message: dict[str, Any], fallback_bot: str) -> str:
+    if message.get("author"):
+        return str(message["author"])
+    if message.get("authorUser"):
+        return "human"
 
-    messages = client.get_previous_messages(bot, **kwargs)
-    return [normalize_message(message) for message in messages]
+    bot = message.get("bot")
+    if isinstance(bot, dict):
+        return (
+            bot.get("displayName")
+            or bot.get("deletionDisplayName")
+            or bot.get("handle")
+            or fallback_bot
+        )
+
+    return fallback_bot
+
+
+def fetch_messages(client: Any, chat: dict[str, Any]) -> list[dict[str, Any]]:
+    chat_node_id = chat.get("id")
+    if not chat_node_id:
+        raise ValueError(f"Chat has no node id: {chat}")
+
+    cursor = None
+    all_edges: list[dict[str, Any]] = []
+    while True:
+        response_json = client.send_request(
+            "gql_POST",
+            "ChatListPaginationQuery",
+            {"count": 100, "cursor": cursor, "id": chat_node_id},
+        )
+        connection = response_json["data"]["node"]["messagesConnection"]
+        edges = connection.get("edges") or []
+        all_edges = edges + all_edges
+
+        page_info = connection.get("pageInfo") or {}
+        if not page_info.get("hasPreviousPage") or not edges:
+            break
+        cursor = page_info.get("startCursor")
+
+    messages: list[dict[str, Any]] = []
+    for edge in all_edges:
+        node = edge.get("node") or {}
+        message = {
+            "author": current_message_author(node, fallback_bot=chat.get("bot") or "bot"),
+            "text": node.get("text") or "",
+            "messageId": node.get("messageId"),
+            "contentType": node.get("contentType"),
+            "state": node.get("state"),
+            "creationTime": node.get("creationTime"),
+            "id": node.get("id"),
+        }
+        messages.append(normalize_message(message))
+
+    return messages
 
 
 def render_chat_markdown(chat: dict[str, Any], messages: Iterable[dict[str, Any]]) -> str:
@@ -231,10 +395,16 @@ def parse_args() -> argparse.Namespace:
         default=0.5,
         help="Seconds to pause between chat message fetches.",
     )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Re-export chats even if raw JSON already exists.",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
+    configure_output_encoding()
     args = parse_args()
 
     try:
@@ -244,7 +414,7 @@ def main() -> int:
         return 1
 
     tokens = get_poe_tokens()
-    client = PoeApi(tokens=tokens)
+    client = create_poe_client(PoeApi, tokens)
 
     output_dir: Path = args.output_dir
     raw_dir = output_dir / "raw_json"
@@ -261,14 +431,20 @@ def main() -> int:
     )
     print(f"Found {len(chats)} chats.")
 
-    markdown_files: list[Path] = []
+    skipped = 0
+    exported = 0
     failures: list[dict[str, Any]] = []
 
     for index, chat in enumerate(chats, start=1):
         title = chat.get("title") or "Untitled"
         bot = chat.get("bot") or "unknown"
-        chat_id = chat.get("chatId") or chat.get("chatCode") or str(index)
-        basename = safe_filename(f"{index:04d}_{bot}_{chat_id}_{title}")
+        basename = chat_export_stem(index, chat)
+        existing_paths = existing_export_paths(chat, raw_dir)
+
+        if existing_paths and not args.no_resume:
+            skipped += 1
+            print(f"[{index}/{len(chats)}] Skipping existing {bot}: {title}")
+            continue
 
         print(f"[{index}/{len(chats)}] Exporting {bot}: {title}")
         try:
@@ -286,11 +462,12 @@ def main() -> int:
 
         markdown_path = markdown_dir / f"{basename}.md"
         markdown_path.write_text(render_chat_markdown(chat, messages), encoding="utf-8")
-        markdown_files.append(markdown_path)
+        exported += 1
 
         if args.sleep:
             time.sleep(args.sleep)
 
+    markdown_files = collect_markdown_files(markdown_dir)
     chunk_paths = write_monica_chunks(markdown_files, chunks_dir, args.chunk_chars)
     prompt_path = write_monica_prompt(output_dir, chunk_paths)
 
@@ -299,8 +476,14 @@ def main() -> int:
             json.dumps(failures, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+    else:
+        failures_path = output_dir / "failures.json"
+        if failures_path.exists():
+            failures_path.unlink()
 
     print("\nDone.")
+    print(f"- Exported this run: {exported}")
+    print(f"- Skipped existing: {skipped}")
     print(f"- Raw JSON: {raw_dir}")
     print(f"- Per-chat Markdown: {markdown_dir}")
     print(f"- Monica upload chunks: {chunks_dir}")
